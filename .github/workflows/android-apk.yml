@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      # 1. Maka ny kaody ao amin'ny GitHub
+      # 1. Maka ny projet ao amin'ny GitHub
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -28,7 +28,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      # 3. Mametraka Java 17
+      # 3. Mametraka Java
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
@@ -46,17 +46,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # 6. Manamarina ny configuration Expo
+      # 6. Manamarina Expo
       - name: Verify Expo configuration
         run: |
           npx expo --version
           npx expo config --type public
 
-      # 7. Mamorona ny dossier Android ho azy ao amin'ny GitHub
+      # 7. Mamorona Android project ao amin'ny GitHub runner
       - name: Generate Android native project
         run: npx expo prebuild --platform android --no-install --non-interactive
 
-      # 8. Manamboatra ny signature Production
+      # 8. Mametraka ny Android keystore
       - name: Configure Android release signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -66,13 +66,11 @@ jobs:
         run: |
           set -e
 
-          echo "Checking Android signing secrets..."
-
           if [ -z "$ANDROID_KEYSTORE_BASE64" ] || \
              [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || \
              [ -z "$ANDROID_KEY_ALIAS" ] || \
              [ -z "$ANDROID_KEY_PASSWORD" ]; then
-            echo "ERROR: One or more Android signing secrets are missing."
+            echo "ERROR: Missing Android signing secrets."
             exit 1
           fi
 
@@ -83,7 +81,7 @@ jobs:
             exit 1
           fi
 
-          echo "Keystore successfully decoded."
+          echo "Keystore decoded successfully."
 
           cat >> android/gradle.properties <<EOF
 
@@ -93,39 +91,84 @@ jobs:
           MYAPP_UPLOAD_KEY_PASSWORD=$ANDROID_KEY_PASSWORD
           EOF
 
-          # Manamboatra ny build.gradle tsy mamorona release block duplicate
+          # Manamboatra ny signing configuration tsy manimba Gradle
           python3 - <<'PY'
           from pathlib import Path
+          import re
 
           path = Path("android/app/build.gradle")
           content = path.read_text()
 
-          def find_block(text, opening):
-              start = text.find(opening)
-              if start == -1:
-                  raise RuntimeError(f"Block not found: {opening}")
-
-              brace = text.find("{", start)
-              if brace == -1:
-                  raise RuntimeError(f"Opening brace not found: {opening}")
-
+          def matching_brace(text, opening_brace):
               depth = 0
-              for i in range(brace, len(text)):
+              for i in range(opening_brace, len(text)):
                   if text[i] == "{":
                       depth += 1
                   elif text[i] == "}":
                       depth -= 1
                       if depth == 0:
-                          return start, brace, i
+                          return i
+              raise RuntimeError("Unclosed Gradle block")
 
-              raise RuntimeError(f"Unclosed block: {opening}")
+          def locate_block(text, pattern, start=0):
+              match = re.search(pattern, text[start:])
+              if not match:
+                  return None
 
-          # Mitady ny android block
-          android_start, android_open, android_end = find_block(content, "android {")
+              block_start = start + match.start()
+              opening = text.find("{", block_start)
+              if opening == -1:
+                  raise RuntimeError("Opening brace not found: " + pattern)
 
-          # Manampy signingConfigs.release raha mbola tsy misy
-          if "MYAPP_UPLOAD_STORE_FILE" not in content:
-              signing_block = """
+              closing = matching_brace(text, opening)
+              return block_start, opening, closing
+
+          # Hamarino fa misy android block
+          android_block = locate_block(content, r"\bandroid\s*\{")
+          if not android_block:
+              raise RuntimeError("android block not found")
+
+          # Mitady signingConfigs efa misy
+          signing_block = locate_block(
+              content,
+              r"\bsigningConfigs\s*\{",
+              android_block[1]
+          )
+
+          release_signing = """
+                  release {
+                      storeFile file(MYAPP_UPLOAD_STORE_FILE)
+                      storePassword MYAPP_UPLOAD_STORE_PASSWORD
+                      keyAlias MYAPP_UPLOAD_KEY_ALIAS
+                      keyPassword MYAPP_UPLOAD_KEY_PASSWORD
+                  }
+          """
+
+          if signing_block:
+              signing_content = content[
+                  signing_block[1] + 1:signing_block[2]
+              ]
+
+              if not re.search(r"\brelease\s*\{", signing_content):
+                  insert_at = signing_block[2]
+                  content = (
+                      content[:insert_at]
+                      + "\n"
+                      + release_signing
+                      + "\n    "
+                      + content[insert_at:]
+                  )
+          else:
+              build_types = locate_block(
+                  content,
+                  r"\bbuildTypes\s*\{",
+                  android_block[1]
+              )
+
+              if not build_types:
+                  raise RuntimeError("buildTypes block not found")
+
+              new_signing_block = """
               signingConfigs {
                   release {
                       storeFile file(MYAPP_UPLOAD_STORE_FILE)
@@ -137,73 +180,65 @@ jobs:
 
           """
 
-              build_types_pos = content.find("buildTypes {", android_open)
+              content = (
+                  content[:build_types[0]]
+                  + new_signing_block
+                  + content[build_types[0]:]
+              )
 
-              if build_types_pos == -1:
-                  raise RuntimeError("buildTypes block not found in build.gradle")
-
-              content = content[:build_types_pos] + signing_block + content[build_types_pos:]
-
-          # Mitady ny buildTypes
-          bt_start, bt_open, bt_end = find_block(content, "buildTypes {")
-
-          build_types_content = content[bt_open:bt_end + 1]
-
-          # Mitady ny release block ao anatin'ny buildTypes
-          release_start = build_types_content.find("release {")
-
-          if release_start == -1:
-              raise RuntimeError("Release block not found inside buildTypes")
-
-          release_open = build_types_content.find("{", release_start)
-
-          depth = 0
-          release_end = -1
-
-          for i in range(release_open, len(build_types_content)):
-              if build_types_content[i] == "{":
-                  depth += 1
-              elif build_types_content[i] == "}":
-                  depth -= 1
-                  if depth == 0:
-                      release_end = i
-                      break
-
-          if release_end == -1:
-              raise RuntimeError("Release block is not properly closed")
-
-          release_block = build_types_content[release_start:release_end + 1]
-
-          # Manolo ny debug signing ho release signing
-          if "signingConfig signingConfigs.release" not in release_block:
-              if "signingConfig signingConfigs.debug" in release_block:
-                  release_block = release_block.replace(
-                      "signingConfig signingConfigs.debug",
-                      "signingConfig signingConfigs.release",
-                      1
-                  )
-              else:
-                  release_block = release_block.replace(
-                      "{",
-                      "{\n            signingConfig signingConfigs.release",
-                      1
-                  )
-
-          build_types_content = (
-              build_types_content[:release_start]
-              + release_block
-              + build_types_content[release_end + 1:]
+          # Averina tadiavina ny buildTypes rehefa avy nanova ny fichier
+          android_block = locate_block(content, r"\bandroid\s*\{")
+          build_types = locate_block(
+              content,
+              r"\bbuildTypes\s*\{",
+              android_block[1]
           )
 
+          if not build_types:
+              raise RuntimeError("buildTypes block not found")
+
+          # Mitady release ao anatin'ny buildTypes
+          release_block = locate_block(
+              content,
+              r"\brelease\s*\{",
+              build_types[1] + 1
+          )
+
+          if not release_block or release_block[2] > build_types[2]:
+              raise RuntimeError("Release block not found inside buildTypes")
+
+          release_content = content[
+              release_block[1] + 1:release_block[2]
+          ]
+
+          # Manova ny signingConfig ao amin'ny release block
+          signing_line = re.search(
+              r"(?m)^[ \t]*signingConfig\s+.*$",
+              release_content
+          )
+
+          if signing_line:
+              release_content = (
+                  release_content[:signing_line.start()]
+                  + "            signingConfig signingConfigs.release"
+                  + release_content[signing_line.end():]
+              )
+          else:
+              release_content = (
+                  "\n            signingConfig signingConfigs.release"
+                  + release_content
+              )
+
+          # Averina apetraka ny release block
           content = (
-              content[:bt_open]
-              + build_types_content[bt_open - bt_start:]
-              + content[bt_end + 1:]
+              content[:release_block[1] + 1]
+              + release_content
+              + content[release_block[2]:]
           )
 
           path.write_text(content)
 
-          print("Release signing configuration successfully applied.")
+          print("Android release signing configured successfully.")
           PY
 
       # 9. Manamboatra APK Production
@@ -213,7 +248,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
-      # 10. Manamarina fa misy ny APK
+      # 10. Manamarina ny APK
       - name: Verify Production APK
         run: |
           APK="android/app/build/outputs/apk/release/app-release.apk"
@@ -223,7 +258,7 @@ jobs:
             exit 1
           fi
 
-          echo "Production APK successfully generated!"
+          echo "Production APK successfully generated."
           ls -lh "$APK"
 
       # 11. Manamarina ny signature
@@ -240,7 +275,7 @@ jobs:
 
           "$APKSIGNER" verify --verbose "$APK"
 
-      # 12. Mitahiry ny APK ao amin'ny GitHub Actions Artifacts
+      # 12. Mitahiry APK ao amin'ny GitHub Artifacts
       - name: Upload LifeArtNotes Production APK
         uses: actions/upload-artifact@v4
         with:
