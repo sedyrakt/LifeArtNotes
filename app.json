@@ -45,9 +45,6 @@
         "asyncRoutes": {
           "web": true
         }
-      },
-      "eas": {
-        "projectId": "d7f49bff-4358-415a-8342-87792cb6683c"
       }
     },
     "runtimeVersion": {
